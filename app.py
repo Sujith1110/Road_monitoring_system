@@ -110,18 +110,25 @@ def monitoring_loop(interior_src=0, exterior_src=1):
 
     # If one or both cameras failed to open, try scanning indices to find available cameras
     if not interior_ok or not exterior_ok:
-        # prefer not to overwrite an already-opened camera
-        assigned = set()
-        if interior_ok:
-            assigned.add('in')
-        if exterior_ok:
-            assigned.add('ex')
+        # Track which physical index numbers are already claimed, so we
+        # NEVER open the same physical camera twice for two different
+        # slots. (The previous version built an "assigned" set but never
+        # actually checked it — that's why both feeds could end up
+        # reading the same physical webcam, which also causes the
+        # camera driver to fight itself between two readers and freeze.)
+        used_indices = set()
+        if interior_ok and isinstance(interior_src, (int, float)):
+            used_indices.add(int(interior_src))
+        if exterior_ok and isinstance(exterior_src, (int, float)):
+            used_indices.add(int(exterior_src))
 
         # scan common indices 0..5
         for i in range(6):
             if interior_ok and exterior_ok:
                 break
-            # skip if user explicitly provided this index and it failed earlier
+            if i in used_indices:
+                continue   # already claimed by the other feed — skip it
+
             try:
                 probe = _open_cap(i)
             except Exception:
@@ -144,6 +151,7 @@ def monitoring_loop(interior_src=0, exterior_src=1):
                         pass
                 cap_in = probe
                 interior_ok = True
+                used_indices.add(i)
                 continue
 
             if not exterior_ok:
@@ -154,7 +162,14 @@ def monitoring_loop(interior_src=0, exterior_src=1):
                         pass
                 cap_ext = probe
                 exterior_ok = True
+                used_indices.add(i)
                 continue
+
+        if not exterior_ok:
+            log_debug(
+                "Only one physical camera found — exterior will show a "
+                "placeholder until a second camera is connected."
+            )
 
     frame_count = 0
     interior_fail = 0
@@ -177,10 +192,20 @@ def monitoring_loop(interior_src=0, exterior_src=1):
             return obj
         return str(obj)
 
+    TARGET_FRAME_INTERVAL = 0.04   # ~25 fps target
+
     while monitoring_active:
+        loop_start = time.time()
         frame_count += 1
 
         # ── Interior / Driver frame ──────────────────────
+        # interior_is_real tracks whether `in_frame` is genuine camera
+        # video or just a placeholder graphic. We use this below to
+        # SKIP running the AI pipeline on placeholder frames — running
+        # face/lane detection on a plain colored box with text on it
+        # can produce meaningless "detections" that were previously
+        # getting logged as if they were real alerts.
+        interior_is_real = False
         if interior_ok and cap_in is not None:
             ret, in_frame = cap_in.read()
             if not ret or in_frame is None:
@@ -188,7 +213,7 @@ def monitoring_loop(interior_src=0, exterior_src=1):
                 in_frame = _demo_frame("Interior Camera Unavailable", (480, 640, 3), (30, 30, 60))
             else:
                 interior_fail = 0
-                # success
+                interior_is_real = True
                 if frame_count % 30 == 0:
                     log_debug(f"interior read OK at frame {frame_count}")
         else:
@@ -211,6 +236,7 @@ def monitoring_loop(interior_src=0, exterior_src=1):
             interior_fail = 0
 
         # ── Exterior / Road frame ────────────────────────
+        exterior_is_real = False
         if exterior_ok and cap_ext is not None:
             ret, ext_frame = cap_ext.read()
             if not ret or ext_frame is None:
@@ -218,6 +244,7 @@ def monitoring_loop(interior_src=0, exterior_src=1):
                 ext_frame = _demo_frame("Exterior Camera Unavailable", (480, 640, 3), (30, 60, 30))
             else:
                 exterior_fail = 0
+                exterior_is_real = True
                 if frame_count % 30 == 0:
                     log_debug(f"exterior read OK at frame {frame_count}")
         else:
@@ -240,12 +267,42 @@ def monitoring_loop(interior_src=0, exterior_src=1):
             exterior_fail = 0
 
         # ── Run AI modules ───────────────────────────────
-        driver_results = driver_monitor.process(in_frame)
-        road_results   = road_monitor.process(ext_frame)
+        # Only run real detection when we have a real camera frame.
+        # A placeholder frame (colored box + text) is not something the
+        # detectors were ever meant to see, and running lane/face
+        # detection on it can produce meaningless "detections" that
+        # would otherwise get logged into the database as real events.
+        if interior_is_real:
+            driver_results = driver_monitor.process(in_frame)
+            driver_results['camera_unavailable'] = False
+            annotated_in = driver_monitor.annotate(in_frame.copy(), driver_results)
+        else:
+            driver_results = {
+                'drowsy': False, 'sleeping': False, 'yawning': False,
+                'phone_usage': False, 'distracted': False,
+                'ear': None, 'mar': None,
+                'head_yaw': None, 'head_pitch': None, 'head_roll': None,
+                'face_detected': False,
+                'camera_unavailable': True,
+            }
+            annotated_in = in_frame  # already has "camera unavailable" text drawn on it
 
-        # ── Overlay annotations ──────────────────────────
-        annotated_in  = driver_monitor.annotate(in_frame.copy(),  driver_results)
-        annotated_ext = road_monitor.annotate(ext_frame.copy(), road_results)
+        if exterior_is_real:
+            road_results = road_monitor.process(ext_frame)
+            road_results['camera_unavailable'] = False
+            annotated_ext = road_monitor.annotate(ext_frame.copy(), road_results)
+        else:
+            road_results = {
+                'lane_deviation': False, 'deviation_side': None, 'deviation_pct': 0.0,
+                'lane_state': 'NORMAL',
+                'vehicles_detected': [], 'pedestrians_detected': [], 'obstacles_detected': [],
+                'speed_kmh': 0.0, 'over_speed': False,
+                'lane_centre_x': 0, 'frame_centre_x': 0,
+                'ttc': float('inf'),
+                'fcw': {'warning': False, 'level': 'SAFE', 'message': 'Camera unavailable', 'ttc': float('inf'), 'risk': 'SAFE'},
+                'camera_unavailable': True,
+            }
+            annotated_ext = ext_frame  # already has "camera unavailable" text drawn on it
 
         # ── Alert evaluation ─────────────────────────────
         alerts = alert_system.evaluate(driver_results, road_results)
@@ -277,7 +334,22 @@ def monitoring_loop(interior_src=0, exterior_src=1):
             }
         })
 
-        time.sleep(0.04)   # ~25 fps cap
+        # ── Adaptive frame pacing ─────────────────────────
+        # The old code did a FIXED time.sleep(0.04) here regardless of
+        # how long everything above actually took. If AI processing
+        # took longer than 40ms (very likely with YOLO + MediaPipe
+        # running every frame), that fixed sleep just added MORE delay
+        # on top, and the extra delay keeps compounding frame after
+        # frame — which is exactly what "stuttery, frame-by-frame"
+        # playback looks like. This version only sleeps for whatever
+        # time is LEFT after processing, and never sleeps a negative
+        # amount.
+        elapsed = time.time() - loop_start
+        remaining = TARGET_FRAME_INTERVAL - elapsed
+        if remaining > 0:
+            time.sleep(remaining)
+        elif frame_count % 30 == 0:
+            log_debug(f"frame {frame_count} took {elapsed*1000:.0f}ms — slower than {TARGET_FRAME_INTERVAL*1000:.0f}ms target")
 
     if cap_in is not None and getattr(cap_in, 'isOpened', lambda: False)():
         cap_in.release()

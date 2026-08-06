@@ -7,7 +7,9 @@ Detects:
   • Sleeping     — Prolonged eye closure
   • Head pose    — Yaw / Pitch / Roll via solvePnP
   • Phone usage  — Hand-near-ear heuristic via MediaPipe Hands
-  • Distraction  — Head yaw deviation from centre
+  • Distraction  — Head yaw/pitch deviation from centre, debounced
+                   over several frames so a single noisy frame or a
+                   brief moment of looking away doesn't fire an alert.
 
 All detectors work on standard RGB frames (no GPU required).
 """
@@ -18,14 +20,15 @@ import time
 import math
 from collections import deque
 
+import importlib
+
 mp = None
 mp_solutions = None
 try:
     import mediapipe as mp
-    try:
-        mp_solutions = mp.solutions
-    except AttributeError:
-        import mediapipe.solutions as mp_solutions
+    mp_solutions = getattr(mp, 'solutions', None)
+    if mp_solutions is None:
+        mp_solutions = importlib.import_module('mediapipe.solutions')
     MEDIAPIPE_OK = True
 except ImportError:
     MEDIAPIPE_OK = False
@@ -37,12 +40,10 @@ except Exception as exc:
 from config import Config
 
 # ─── MediaPipe indices ────────────────────────────────────────────
-# Face mesh landmarks used for EAR (both eyes)
 LEFT_EYE_IDX  = [362, 385, 387, 263, 373, 380]
 RIGHT_EYE_IDX = [33,  160, 158, 133, 153, 144]
-# Mouth corners + top + bottom
 MOUTH_IDX     = [61, 291, 13, 14]   # left, right, top, bottom
-# For head pose (canonical 3-D model points)
+
 _3D_MODEL_POINTS = np.array([
     [0.0,   0.0,    0.0],     # Nose tip
     [0.0,  -330.0, -65.0],    # Chin
@@ -67,6 +68,16 @@ class DriverMonitor:
         self._ear_frames   = 0
         self._mar_frames   = 0
         self._sleep_start  = None
+
+        # NEW — debounce counters so single noisy frames can't fire alerts
+        self._distract_frames = 0
+        self._noface_frames   = 0
+
+        # How many consecutive frames of head-turn / no-face are needed
+        # before we call it real distraction. Falls back to a sane
+        # default (~1 second at 20fps) if not set in config.py.
+        self._distract_consec = getattr(self.cfg, 'DISTRACTION_CONSEC_FRAMES', 20)
+        self._noface_consec   = getattr(self.cfg, 'NOFACE_CONSEC_FRAMES', 20)
 
         # State memory (for UI)
         self._last_results = {}
@@ -129,6 +140,7 @@ class DriverMonitor:
         if face_out.multi_face_landmarks:
             lm = face_out.multi_face_landmarks[0].landmark
             results['face_detected'] = True
+            self._noface_frames = 0   # face is back — clear the no-face counter
 
             coords = np.array([[p.x * w, p.y * h] for p in lm])
 
@@ -163,14 +175,35 @@ class DriverMonitor:
             results['head_yaw']   = round(yaw,   1)
             results['head_pitch'] = round(pitch, 1)
             results['head_roll']  = round(roll,  1)
-            results['distracted'] = (
+
+            # ── Distraction — DEBOUNCED ─────────────────────
+            # A single frame over threshold no longer fires an alert.
+            # The head has to stay turned/tilted for several frames in
+            # a row (roughly a second, by default) before we call it
+            # real distraction. This is the same pattern already used
+            # for drowsy (EAR) and yawn (MAR) above.
+            raw_distracted = (
                 abs(yaw)   > self.cfg.HEAD_YAW_THRESHOLD or
                 abs(pitch) > self.cfg.HEAD_PITCH_THRESHOLD
             )
+            if raw_distracted:
+                self._distract_frames += 1
+            else:
+                self._distract_frames = max(0, self._distract_frames - 2)
+            results['distracted'] = self._distract_frames >= self._distract_consec
+
         else:
-            # No face — possible distraction / looking away
+            # No face detected this frame.
             self._ear_frames = 0
-            results['distracted'] = True
+            self._distract_frames = 0
+            self._noface_frames += 1
+
+            # Only treat this as "distracted" once the face has been
+            # missing for a sustained stretch — a single blurry/glare
+            # frame shouldn't trigger an alert. Until then, keep
+            # reporting whatever we last knew (defaults to False here
+            # since results was freshly initialised above).
+            results['distracted'] = self._noface_frames >= self._noface_consec
 
         # ── Hand detection — phone usage heuristic ─────────
         hand_out = self._hands.process(rgb)
@@ -197,10 +230,8 @@ class DriverMonitor:
     def annotate(self, frame: np.ndarray, results: dict) -> np.ndarray:
         h, w = frame.shape[:2]
 
-        # Status bar background
         cv2.rectangle(frame, (0, 0), (w, 32), (20, 20, 20), -1)
 
-        # EAR / MAR
         ear_txt = f"EAR:{results['ear']:.2f}" if results['ear'] is not None else "EAR:--"
         cv2.putText(frame, ear_txt, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                     (255, 255, 255), 1)
@@ -210,7 +241,6 @@ class DriverMonitor:
         cv2.putText(frame, f"FPS:{self.fps}", (w - 75, 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, (180, 255, 180), 1)
 
-        # Alert overlays
         alerts_active = []
         if results['sleeping']:
             alerts_active.append(('SLEEPING!', (0, 0, 200)))
@@ -229,7 +259,6 @@ class DriverMonitor:
             cv2.putText(frame, txt, (6, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
                         (255, 255, 255), 2)
 
-        # Face not detected indicator
         if not results['face_detected']:
             cv2.putText(frame, 'NO FACE DETECTED', (w//2 - 100, h//2),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
@@ -253,7 +282,6 @@ class DriverMonitor:
         return (_ear(LEFT_EYE_IDX) + _ear(RIGHT_EYE_IDX)) / 2.0
 
     def _compute_mar(self, coords: np.ndarray) -> float:
-        # vertical opening / horizontal width
         vert = self._euclidean(coords[MOUTH_IDX[2]], coords[MOUTH_IDX[3]])
         horiz = self._euclidean(coords[MOUTH_IDX[0]], coords[MOUTH_IDX[1]])
         return vert / (horiz + 1e-6)
@@ -278,7 +306,6 @@ class DriverMonitor:
             if not ok:
                 return 0.0, 0.0, 0.0
             rmat, _ = cv2.Rodrigues(rvec)
-            # Euler angles
             sy = math.sqrt(rmat[0, 0] ** 2 + rmat[1, 0] ** 2)
             singular = sy < 1e-6
             if not singular:
@@ -299,7 +326,6 @@ class DriverMonitor:
         landmark, flag phone usage.
         """
         try:
-            # Ear landmark indices in MediaPipe Face Mesh
             LEFT_EAR_IDX  = 234
             RIGHT_EAR_IDX = 454
             ear_l = face_landmarks[LEFT_EAR_IDX]
@@ -311,7 +337,7 @@ class DriverMonitor:
             threshold = w * 0.20
 
             for hand_lm in hand_landmarks_list:
-                wrist = hand_lm.landmark[0]   # index 0 is wrist
+                wrist = hand_lm.landmark[0]
                 wrist_pt = np.array([wrist.x * w, wrist.y * h])
                 for ear_pt in ear_pts:
                     if np.linalg.norm(wrist_pt - ear_pt) < threshold:

@@ -32,7 +32,7 @@ while True:
 
     cv2.imshow("Original", frame)
     cv2.imshow("Bird Eye", bird)
-    cv2.imshow("Sliding Window", result["out_img"])
+    cv2.imshow("Sliding Window + Polynomial", result["out_img"])
 
     plt.clf()
     plt.title("Histogram")

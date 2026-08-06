@@ -7,6 +7,8 @@ Detects:
   • Pedestrians      — YOLOv8 object detection
   • Obstacles        — Any detected object class not vehicle/pedestrian
   • Speed estimation — Optical flow magnitude converted to km/h estimate
+  • TTC / FCW        — Bounding-box expansion based Time-To-Collision
+                        fed into the Forward Collision Warning engine
 
 Falls back gracefully when ultralytics is not installed.
 """
@@ -16,6 +18,8 @@ import numpy as np
 import time
 import math
 from collections import deque
+from modules.fcw_engine import ForwardCollisionWarning
+from modules.adas_decision_engine import ADASDecisionEngine
 
 try:
     from ultralytics import YOLO
@@ -35,6 +39,12 @@ COCO_NAMES = {
     0: 'Person', 1: 'Bicycle', 2: 'Car', 3: 'Motorcycle',
     5: 'Bus', 7: 'Truck',
 }
+
+# Danger-corridor bounds (fraction of frame width) — a vehicle box whose
+# centre falls inside this band is treated as "roughly ahead of us" for
+# TTC purposes. Keep in sync with the lane ROI trapezoid below.
+CORRIDOR_LEFT_FRAC  = 0.30
+CORRIDOR_RIGHT_FRAC = 0.70
 
 
 class RoadMonitor:
@@ -60,16 +70,34 @@ class RoadMonitor:
         # Lane deviation state
         self._lane_centre_history = deque(maxlen=15)
 
+        # TTC state — tracks the closest in-corridor vehicle box width
+        # between consecutive frames so we can estimate closing rate.
+        self._prev_ttc_width = None
+        self._prev_ttc_time  = None
+
+        # ADAS modules
+        self.fcw  = ForwardCollisionWarning()
+        self.adas = ADASDecisionEngine()
+
     # ─────────────────────────────────────────────
     #  Public API
     # ─────────────────────────────────────────────
 
-    def process(self, frame: np.ndarray) -> dict:
+    def process(self, frame: np.ndarray, driver_state="NORMAL", phone_state="NORMAL") -> dict:
+        """
+        Run the full road pipeline on one frame.
+
+        driver_state / phone_state: pass the DriverMonitor's current
+        state strings in here (from app.py, where both camera pipelines
+        are combined) so the ADAS decision engine can actually fuse
+        driver + road risk instead of always seeing "NORMAL".
+        """
         h, w = frame.shape[:2]
         results = {
             'lane_deviation':       False,
             'deviation_side':       None,    # 'LEFT' | 'RIGHT'
             'deviation_pct':        0.0,
+            'lane_state':           'NORMAL',
             'vehicles_detected':    [],
             'pedestrians_detected': [],
             'obstacles_detected':   [],
@@ -88,8 +116,36 @@ class RoadMonitor:
         else:
             self._demo_objects(results, h, w)
 
-        # ── Speed estimation via optical flow ─────────────
+        # ── Speed estimation ──────────────────────────────
         self._estimate_speed(frame, results)
+
+        # ── Time-To-Collision estimate ─────────────────────
+        ttc = self._estimate_ttc(results, w)
+        results['ttc'] = ttc
+
+        # ── Forward Collision Warning ─────────────────────
+        # NOTE: evaluate() takes (ttc, risk). Passing risk="SAFE" (its
+        # default) tells it to *derive* the risk level from ttc itself —
+        # that's the built-in auto-classification path in fcw_engine.py.
+        fcw_result = self.fcw.evaluate(ttc=ttc, risk="SAFE")
+        results['fcw'] = self.fcw.as_dict(fcw_result)
+
+        # ── ADAS Decision Engine ──────────────────────────
+        # fcw_result.risk (not .state — FCWResult has no .state field)
+        # is the actual classification: SAFE / WARNING / DANGER / EMERGENCY.
+        adas_result = self.adas.evaluate(
+            driver_state=driver_state,
+            phone_state=phone_state,
+            fcw_state=fcw_result.risk,
+            lane_state=results.get('lane_state', 'NORMAL'),
+        )
+        # Store safely whether or not ADASDecisionEngine exposes as_dict().
+        if hasattr(self.adas, 'as_dict'):
+            results['adas'] = self.adas.as_dict(adas_result)
+        elif hasattr(adas_result, '__dict__'):
+            results['adas'] = vars(adas_result)
+        else:
+            results['adas'] = adas_result
 
         return results
 
@@ -141,6 +197,9 @@ class RoadMonitor:
             banners.append((f"OVER SPEED {results['speed_kmh']:.0f}km/h!", (0, 0, 255)))
         if results['pedestrians_detected']:
             banners.append(('PEDESTRIAN AHEAD!', (0, 128, 255)))
+        fcw = results.get('fcw')
+        if fcw and fcw.get('warning'):
+            banners.append((fcw.get('message', 'COLLISION WARNING'), fcw.get('color', (0, 0, 255))))
 
         for i, (txt, color) in enumerate(banners):
             y = 65 + i * 35
@@ -213,6 +272,13 @@ class RoadMonitor:
         if abs(deviation) > self.cfg.LANE_DEVIATION_THRESHOLD:
             results['lane_deviation'] = True
             results['deviation_side'] = 'RIGHT' if deviation > 0 else 'LEFT'
+            # NOTE: confirm these exact string values against whatever
+            # adas_decision_engine.py expects for lane_state — I don't
+            # have that file yet, so this is a reasonable guess, not
+            # a verified contract.
+            results['lane_state'] = results['deviation_side']
+        else:
+            results['lane_state'] = 'NORMAL'
 
     def _draw_lane_overlay(self, frame, results, h, w):
         """Draw lane lines and centre marker."""
@@ -300,3 +366,56 @@ class RoadMonitor:
 
         results['speed_kmh']  = round(smooth_speed, 1)
         results['over_speed'] = smooth_speed > self.cfg.SPEED_ALERT_KMH
+
+    # ─────────────────────────────────────────────
+    #  Time-To-Collision (bounding-box expansion method)
+    # ─────────────────────────────────────────────
+
+    def _estimate_ttc(self, results, w) -> float:
+        """
+        Approximate TTC using the rate a vehicle's bounding box widens
+        between frames (classic monocular "looming" cue): the faster a
+        box grows, the sooner it will fill the frame / reach us.
+
+            TTC ≈ width_now / ((width_now - width_prev) / dt)
+
+        Only the closest (largest-box) vehicle inside the danger
+        corridor is considered — a car in an adjacent lane shouldn't
+        trigger a forward-collision warning.
+
+        Returns float('inf') when there's nothing ahead to be
+        concerned about, or when the box isn't actually growing
+        (i.e. not closing in on us).
+        """
+        now = time.time()
+
+        # Pick the closest in-corridor vehicle (largest bbox width).
+        candidate_width = None
+        for obj in results.get('vehicles_detected', []):
+            x1, y1, x2, y2 = obj['box']
+            cx = (x1 + x2) / 2.0
+            if not (w * CORRIDOR_LEFT_FRAC <= cx <= w * CORRIDOR_RIGHT_FRAC):
+                continue   # not roughly ahead of us — skip
+            box_w = x2 - x1
+            if candidate_width is None or box_w > candidate_width:
+                candidate_width = box_w
+
+        if candidate_width is None:
+            # Nothing ahead — reset state so a future re-appearance
+            # doesn't get compared against a stale, unrelated frame.
+            self._prev_ttc_width = None
+            self._prev_ttc_time  = None
+            return float('inf')
+
+        ttc = float('inf')
+        if self._prev_ttc_width is not None and self._prev_ttc_time is not None:
+            dt = now - self._prev_ttc_time
+            dw = candidate_width - self._prev_ttc_width
+            if dt > 0 and dw > 0.5:   # box must be visibly growing
+                growth_rate = dw / dt
+                ttc = candidate_width / growth_rate
+                ttc = max(0.1, min(ttc, 60.0))   # clamp to a sane range
+
+        self._prev_ttc_width = candidate_width
+        self._prev_ttc_time  = now
+        return ttc
